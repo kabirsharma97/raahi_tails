@@ -1,0 +1,11 @@
+# Example reverse proxy: automatic HTTPS, and it OVERWRITES X-Forwarded-For so clients can't spoof their address
+# (the app records it in the audit log and uses it for sign-in throttling).
+raahi.example.com {
+	encode zstd gzip
+	request_body { max_size 12MB }
+	reverse_proxy 127.0.0.1:3000 {
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Real-IP {remote_host}
+	}
+	# Extra brake on guessing passwords, per client address (needs the caddy-ratelimit plugin; otherwise use your host's WAF).
+}

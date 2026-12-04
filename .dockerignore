@@ -1,0 +1,14 @@
+.git
+.github
+.next
+node_modules
+.env
+.env.*
+!.env.example
+storage
+backups
+test-results
+playwright-report
+tests
+docs
+*.tsbuildinfo

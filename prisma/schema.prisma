@@ -1,0 +1,1490 @@
+// RAAHI TAILS — Prisma schema.
+// Conventions:
+//  * Money: Decimal(14,2). Rates/percentages: Decimal(9,4) or higher. Never Float.
+//  * Calendar days (check-in, expense date): @db.Date.  Instants: DateTime (timestamptz semantics, stored UTC).
+//  * Hand-written SQL (extensions, triggers, exclusion constraints) lives in migration files; see docs/DATABASE.md.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  OWNER
+  PARTNER
+  MANAGER
+  STAFF
+}
+
+enum UserStatus {
+  INVITED // created, password not yet set
+  ACTIVE
+  DISABLED
+}
+
+enum PropertyStage {
+  SETUP // Phase 1: pre-opening
+  LIVE // Phase 2: live operations
+}
+
+enum UserTokenKind {
+  INVITE
+  PASSWORD_RESET
+}
+
+model Business {
+  id         String     @id @default(cuid())
+  name       String
+  currency   String     @default("INR")
+  timezone   String     @default("Asia/Kolkata")
+  createdAt  DateTime   @default(now())
+  updatedAt  DateTime   @updatedAt
+  properties Property[]
+  users      User[]
+}
+
+model Property {
+  id                String        @id @default(cuid())
+  businessId        String
+  name              String
+  district          String?
+  address           String?
+  stage             PropertyStage @default(SETUP)
+  liveSince         DateTime?
+  // Owner-set floor used by the cash-runway alerts (Milestone 3).
+  minCashReserve    Decimal       @default(0) @db.Decimal(14, 2)
+  remindersSyncedAt DateTime?
+  /// Last booking number issued (BK-000123); incremented atomically.
+  bookingSeq        Int           @default(0)
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  business            Business            @relation(fields: [businessId], references: [id], onDelete: Restrict)
+  attachments         Attachment[]
+  scenarios           Scenario[]
+  unitTypes           UnitType[]
+  units               Unit[]
+  guests              Guest[]
+  bookings            Booking[]
+  reminders           Reminder[]
+  candidateProperties CandidateProperty[]
+  scoreCriterions     ScoreCriterion[]
+  accounts            Account[]
+  transactions        Transaction[]
+  taxRates            TaxRate[]
+  partners            Partner[]
+  fundingSources      FundingSource[]
+  setupBudgetLines    SetupBudgetLine[]
+  setupExpenses       SetupExpense[]
+  fixedAssets         FixedAsset[]
+  leases              Lease[]
+  complianceItems     ComplianceItem[]
+  recurringTasks      RecurringTask[]
+  inventoryItems      InventoryItem[]
+  stockMovements      StockMovement[]
+  purchases           Purchase[]
+  menuItems           MenuItem[]
+  cafeSales           CafeSale[]
+  operatingExpenses   OperatingExpense[]
+  cafeSeq             Int                 @default(0)
+  employees           Employee[]
+  tasks               Task[]
+  maintenanceTickets  MaintenanceTicket[]
+  incidents           Incident[]
+  safetyChecks        SafetyCheck[]
+
+  @@index([businessId])
+}
+
+model User {
+  id                String     @id @default(cuid())
+  businessId        String
+  email             String     @unique // always stored lower-cased
+  name              String
+  role              Role
+  status            UserStatus @default(INVITED)
+  passwordHash      String? // argon2id; null until the invitee sets a password
+  passwordChangedAt DateTime?
+  failedLogins      Int        @default(0)
+  lockedUntil       DateTime?
+  lastLoginAt       DateTime?
+  createdAt         DateTime   @default(now())
+  updatedAt         DateTime   @updatedAt
+
+  business Business              @relation(fields: [businessId], references: [id], onDelete: Restrict)
+  sessions Session[]
+  tokens   UserToken[]
+  grants   UserPermissionGrant[]
+
+  @@index([businessId])
+}
+
+// One-time invite / reset tokens. Only the HMAC of the token is stored.
+model UserToken {
+  id          String        @id @default(cuid())
+  userId      String
+  kind        UserTokenKind
+  tokenHash   String        @unique
+  expiresAt   DateTime
+  usedAt      DateTime?
+  createdById String?
+  createdAt   DateTime      @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// Server-side sessions. The cookie holds a random token; only its hash is stored.
+model Session {
+  id         String   @id @default(cuid())
+  userId     String
+  tokenHash  String   @unique
+  expiresAt  DateTime
+  userAgent  String?
+  ip         String?
+  createdAt  DateTime @default(now())
+  lastSeenAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+// Per-user exceptions on top of role defaults (e.g. a PARTNER granted owner-personal data).
+model UserPermissionGrant {
+  id          String   @id @default(cuid())
+  userId      String
+  permission  String
+  grantedById String?
+  createdAt   DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, permission])
+}
+
+// Append-only (enforced by DB trigger — see migration 0002).
+model AuditLog {
+  id         String   @id @default(cuid())
+  businessId String?
+  propertyId String?
+  actorId    String?
+  action     String // e.g. CREATE | UPDATE | DELETE | LOGIN | LOGIN_FAILED | REVERSE
+  entityType String
+  entityId   String?
+  before     Json?
+  after      Json?
+  meta       Json?
+  ip         String?
+  createdAt  DateTime @default(now())
+
+  @@index([entityType, entityId])
+  @@index([actorId, createdAt])
+  @@index([createdAt])
+}
+
+// Business events for future analytics (booking_created, sale_recorded, ...). Append-only.
+model DomainEvent {
+  id         String   @id @default(cuid())
+  propertyId String?
+  actorId    String?
+  type       String
+  payload    Json
+  occurredAt DateTime @default(now())
+
+  @@index([type, occurredAt])
+  @@index([propertyId, occurredAt])
+}
+
+// =====================================================================================
+// MILESTONE 2
+// =====================================================================================
+
+enum Tri {
+  YES
+  NO
+  UNKNOWN
+}
+
+enum ConditionRating {
+  EXCELLENT
+  GOOD
+  FAIR
+  POOR
+  UNKNOWN
+}
+
+enum CandidateStatus {
+  PROSPECT
+  SHORTLISTED
+  NEGOTIATING
+  SELECTED
+  REJECTED
+}
+
+enum FlagSeverity {
+  CRITICAL
+  WARNING
+}
+
+enum FundingKind {
+  OWNER_CONTRIBUTION
+  PARTNER_CONTRIBUTION
+  PERSONAL_CAPITAL_ALLOCATION // e.g. mutual-fund redemption
+  LOAN
+  OTHER
+}
+
+enum SetupCategory {
+  SECURITY_DEPOSIT
+  RENT_ADVANCE
+  RENOVATION
+  FURNITURE
+  BEDS_MATTRESSES
+  KITCHEN_EQUIPMENT
+  ELECTRICAL
+  PLUMBING
+  INTERNET_CCTV
+  LEGAL_PROFESSIONAL
+  LICENCES_REGISTRATIONS
+  BRANDING_SIGNAGE
+  INITIAL_INVENTORY
+  MARKETING
+  CONTINGENCY
+}
+
+enum AccountingClass {
+  DEPOSIT_ASSET // refundable security deposit: an asset, not an expense
+  PREPAID_ASSET // advance rent: asset, released to rent expense over the period
+  FIXED_ASSET // capitalised and depreciated
+  INVENTORY_ASSET
+  EXPENSE // expensed when incurred (pre-opening / operating)
+}
+
+enum AccountType {
+  ASSET
+  LIABILITY
+  EQUITY
+  INCOME
+  EXPENSE
+}
+
+enum PaymentKind {
+  CASH
+  BANK
+  UPI
+}
+
+enum PaymentMethod {
+  CASH
+  BANK_TRANSFER
+  UPI
+  CARD
+  CHEQUE
+  OTHER
+}
+
+enum TaxTreatment {
+  TAXABLE
+  EXEMPT
+  NIL_RATED
+  ZERO_RATED
+  NON_GST
+}
+
+enum SupplyType {
+  INTRA_STATE
+  INTER_STATE
+}
+
+enum PriceBasis {
+  EXCLUSIVE
+  INCLUSIVE
+}
+
+enum RentFrequency {
+  MONTHLY
+  QUARTERLY
+  HALF_YEARLY
+  YEARLY
+}
+
+enum LeaseStatus {
+  DRAFT
+  ACTIVE
+  EXPIRED
+  TERMINATED
+}
+
+enum ClauseStatus {
+  NOT_REVIEWED
+  PRESENT
+  ABSENT
+  NEEDS_NEGOTIATION
+  NOT_APPLICABLE
+}
+
+enum ComplianceCategory {
+  TOURISM_REGISTRATION
+  ACCOMMODATION_CLASSIFICATION
+  FSSAI
+  LOCAL_BODY
+  BUILDING_APPROVAL
+  FIRE_SAFETY
+  POLLUTION_CONTROL
+  GST
+  SHOPS_LABOUR
+  INSURANCE
+  ELECTRICAL_SAFETY
+  GENERATOR_MAINTENANCE
+  EMPLOYEE_DOCUMENTATION
+  GUEST_RECORDS
+  OTHER
+}
+
+enum ComplianceStatus {
+  NOT_STARTED
+  DOCUMENTS_REQUIRED
+  APPLICATION_SUBMITTED
+  UNDER_REVIEW
+  APPROVED
+  RENEWAL_DUE
+  EXPIRED
+  NOT_APPLICABLE
+}
+
+/// Your own determination of whether an item applies. The app never decides legal applicability.
+enum Applicability {
+  REQUIRED
+  TO_CONFIRM
+  NOT_APPLICABLE
+}
+
+enum ReminderStatus {
+  PENDING
+  DONE
+  DISMISSED
+}
+
+// ---------- Files ----------
+model Attachment {
+  id           String    @id @default(cuid())
+  propertyId   String
+  entityType   String // CandidateProperty | Lease | ComplianceItem | SetupExpense | Transaction ...
+  entityId     String
+  docType      String? // e.g. "building_completion"; drives the missing-document checklist
+  fileName     String
+  mimeType     String
+  sizeBytes    Int
+  storageKey   String    @unique
+  uploadedById String
+  createdAt    DateTime  @default(now())
+  deletedAt    DateTime?
+
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+
+  @@index([entityType, entityId])
+  @@index([propertyId])
+}
+
+// ---------- Reminders (shared) ----------
+model Reminder {
+  id           String         @id @default(cuid())
+  propertyId   String
+  type         String // RENT_DUE | LEASE_EXPIRY | NOTICE_DEADLINE | RENT_ESCALATION | LOCK_IN_END | COMPLIANCE_EXPIRY | INSURANCE_RENEWAL | INSPECTION | RECURRING_TASK
+  sourceType   String
+  sourceId     String
+  title        String
+  dueDate      DateTime       @db.Date // the event itself
+  remindOn     DateTime       @db.Date // when it should start showing
+  status       ReminderStatus @default(PENDING)
+  dedupeKey    String         @unique // makes regeneration idempotent
+  resolvedAt   DateTime?
+  resolvedById String?
+  createdAt    DateTime       @default(now())
+
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+
+  @@index([propertyId, status, remindOn])
+  @@index([sourceType, sourceId])
+}
+
+// ---------- Scouting ----------
+model CandidateProperty {
+  id         String          @id @default(cuid())
+  propertyId String
+  status     CandidateStatus @default(PROSPECT)
+  name       String
+  location   String?
+  district   String?
+  mapsUrl    String?
+  latitude   Decimal?        @db.Decimal(9, 6)
+  longitude  Decimal?        @db.Decimal(9, 6)
+
+  contactName  String?
+  contactRole  String? // owner | broker
+  contactPhone String?
+  contactEmail String?
+
+  askingMonthlyRent   Decimal? @db.Decimal(14, 2)
+  securityDeposit     Decimal? @db.Decimal(14, 2)
+  brokerage           Decimal? @db.Decimal(14, 2)
+  advanceRentMonths   Decimal? @db.Decimal(5, 2)
+  leaseDurationMonths Int?
+  lockInMonths        Int?
+  noticePeriodMonths  Int?
+  annualEscalationPct Decimal? @db.Decimal(7, 3)
+  // Your estimate of fit-out cost, used for the "required investment" discussion (assumption, not a quote)
+  estimatedSetupCost  Decimal? @db.Decimal(14, 2)
+
+  privateRooms             Int?
+  apartments               Int?
+  dormitories              Int?
+  dormBeds                 Int?
+  bathrooms                Int?
+  restaurantAreaSqft       Int?
+  terrace                  Tri             @default(UNKNOWN)
+  restaurantSeats          Int?
+  parkingCapacity          Int?
+  generatorKva             Decimal?        @db.Decimal(7, 1)
+  water                    Tri             @default(UNKNOWN)
+  internet                 Tri             @default(UNKNOWN)
+  existingFurniture        String?
+  existingKitchenEquipment String?
+  condition                ConditionRating @default(UNKNOWN)
+
+  // What the OWNER STATES — never verified by this app.
+  tourismRegistrationClaim Tri     @default(UNKNOWN)
+  tourismRegistrationNotes String?
+  buildingApprovalsClaim   Tri     @default(UNKNOWN)
+  buildingApprovalsNotes   String?
+  ownerReasonForLeasing    String?
+  notes                    String?
+
+  /// Required-document types you've marked not applicable for this candidate.
+  docsNotApplicable String[]
+
+  createdById String
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  archivedAt  DateTime?
+
+  property Property         @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+  scores   CandidateScore[]
+  flags    RedFlag[]
+
+  @@index([propertyId, status])
+}
+
+model ScoreCriterion {
+  id          String  @id @default(cuid())
+  propertyId  String
+  key         String
+  label       String
+  description String?
+  weight      Decimal @db.Decimal(6, 2)
+  sortOrder   Int     @default(0)
+  active      Boolean @default(true)
+
+  property Property         @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  scores   CandidateScore[]
+
+  @@unique([propertyId, key])
+}
+
+model CandidateScore {
+  id          String   @id @default(cuid())
+  candidateId String
+  criterionId String
+  score       Int // 0..10, enforced by CHECK in migration 0004
+  rationale   String?
+  updatedAt   DateTime @updatedAt
+
+  candidate CandidateProperty @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  criterion ScoreCriterion    @relation(fields: [criterionId], references: [id], onDelete: Cascade)
+
+  @@unique([candidateId, criterionId])
+}
+
+model RedFlag {
+  id          String       @id @default(cuid())
+  candidateId String
+  severity    FlagSeverity
+  title       String
+  detail      String?
+  resolved    Boolean      @default(false)
+  createdById String
+  createdAt   DateTime     @default(now())
+
+  candidate CandidateProperty @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+
+  @@index([candidateId])
+}
+
+// ---------- Ledger (data model now; full UI in Milestone 5) ----------
+model Account {
+  id          String       @id @default(cuid())
+  propertyId  String
+  code        String
+  name        String
+  type        AccountType
+  paymentKind PaymentKind? // set for cash / bank / UPI accounts that can pay or receive
+  isSystem    Boolean      @default(false)
+  active      Boolean      @default(true)
+  createdAt   DateTime     @default(now())
+
+  property Property          @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+  lines    TransactionLine[]
+
+  @@unique([propertyId, code])
+}
+
+/// Append-only. Corrections are made with a reversal transaction (reversalOfId) plus a new posting.
+model Transaction {
+  id            String         @id @default(cuid())
+  propertyId    String
+  date          DateTime       @db.Date
+  description   String
+  reference     String?
+  paymentMethod PaymentMethod?
+  source        String // SETUP_EXPENSE | FUNDING_RECEIPT | MANUAL | ...
+  sourceId      String?
+  reversalOfId  String?        @unique
+  notes         String?
+  createdById   String
+  createdAt     DateTime       @default(now())
+
+  property   Property          @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+  lines      TransactionLine[]
+  reversalOf Transaction?      @relation("Reversal", fields: [reversalOfId], references: [id])
+  reversedBy Transaction?      @relation("Reversal")
+
+  @@index([propertyId, date])
+  @@index([source, sourceId])
+}
+
+model TransactionLine {
+  id            String  @id @default(cuid())
+  transactionId String
+  accountId     String
+  debit         Decimal @default(0) @db.Decimal(14, 2)
+  credit        Decimal @default(0) @db.Decimal(14, 2)
+  memo          String?
+
+  transaction Transaction @relation(fields: [transactionId], references: [id], onDelete: Restrict)
+  account     Account     @relation(fields: [accountId], references: [id], onDelete: Restrict)
+
+  @@index([transactionId])
+  @@index([accountId])
+}
+
+model TaxRate {
+  id          String       @id @default(cuid())
+  propertyId  String
+  name        String // e.g. "GST 5% (user-defined)"
+  ratePercent Decimal      @db.Decimal(7, 3)
+  treatment   TaxTreatment @default(TAXABLE)
+  active      Boolean      @default(true)
+  createdAt   DateTime     @default(now())
+
+  property      Property           @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  expenses      SetupExpense[]
+  unitTypes     UnitType[]
+  menuItems     MenuItem[]
+  opex          OperatingExpense[]
+  purchaseLines PurchaseLine[]
+
+  @@unique([propertyId, name])
+}
+
+// ---------- Investment & setup ----------
+model Partner {
+  id            String   @id @default(cuid())
+  propertyId    String
+  name          String
+  email         String?
+  phone         String?
+  /// Restricted: only readable with the owner.personal permission.
+  agreementNote String?
+  createdAt     DateTime @default(now())
+
+  property Property        @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+  funding  FundingSource[]
+}
+
+model FundingSource {
+  id              String      @id @default(cuid())
+  propertyId      String
+  kind            FundingKind
+  partnerId       String?
+  label           String
+  committedAmount Decimal     @db.Decimal(14, 2)
+  expectedDate    DateTime?   @db.Date
+  /// Restricted (owner.personal): e.g. which mutual fund is being redeemed.
+  personalNote    String?
+  notes           String?
+  createdAt       DateTime    @default(now())
+  archivedAt      DateTime?
+
+  property Property         @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+  partner  Partner?         @relation(fields: [partnerId], references: [id], onDelete: Restrict)
+  loan     Loan?
+  receipts FundingReceipt[]
+
+  @@index([propertyId])
+}
+
+model Loan {
+  id                String    @id @default(cuid())
+  fundingSourceId   String    @unique
+  lender            String
+  annualInterestPct Decimal   @db.Decimal(7, 3)
+  tenureMonths      Int
+  firstEmiDate      DateTime? @db.Date
+
+  fundingSource FundingSource @relation(fields: [fundingSourceId], references: [id], onDelete: Cascade)
+}
+
+/// Money actually received into the business against a funding source (posts to the ledger).
+model FundingReceipt {
+  id              String    @id @default(cuid())
+  fundingSourceId String
+  date            DateTime  @db.Date
+  amount          Decimal   @db.Decimal(14, 2)
+  accountId       String
+  transactionId   String    @unique
+  voidedAt        DateTime?
+  createdById     String
+  createdAt       DateTime  @default(now())
+
+  fundingSource FundingSource @relation(fields: [fundingSourceId], references: [id], onDelete: Restrict)
+
+  @@index([fundingSourceId])
+}
+
+model SetupBudgetLine {
+  id            String        @id @default(cuid())
+  propertyId    String
+  category      SetupCategory
+  plannedAmount Decimal       @db.Decimal(14, 2)
+  notes         String?
+  updatedAt     DateTime      @updatedAt
+
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+
+  @@unique([propertyId, category])
+}
+
+model SetupExpense {
+  id          String        @id @default(cuid())
+  propertyId  String
+  date        DateTime      @db.Date
+  category    SetupCategory
+  description String
+  vendor      String?
+  reference   String?
+  notes       String?
+
+  // Entered values and the GST computation snapshot (so history never changes if rates are edited later)
+  enteredAmount Decimal      @db.Decimal(14, 2)
+  priceBasis    PriceBasis   @default(EXCLUSIVE)
+  supply        SupplyType   @default(INTRA_STATE)
+  taxRateId     String?
+  ratePercent   Decimal      @default(0) @db.Decimal(7, 3)
+  treatment     TaxTreatment @default(NON_GST)
+  taxable       Decimal      @db.Decimal(14, 2)
+  cgst          Decimal      @default(0) @db.Decimal(14, 2)
+  sgst          Decimal      @default(0) @db.Decimal(14, 2)
+  igst          Decimal      @default(0) @db.Decimal(14, 2)
+  totalTax      Decimal      @default(0) @db.Decimal(14, 2)
+  gross         Decimal      @db.Decimal(14, 2)
+  /// Whether input tax is claimable as credit. User's determination; ineligible tax is added to cost.
+  itcEligible   Boolean      @default(false)
+
+  accountingClass  AccountingClass
+  paymentAccountId String
+  paymentMethod    PaymentMethod
+  transactionId    String? // current ledger posting
+
+  voidedAt    DateTime?
+  voidedById  String?
+  createdById String
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  property Property    @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+  taxRate  TaxRate?    @relation(fields: [taxRateId], references: [id], onDelete: Restrict)
+  asset    FixedAsset?
+
+  @@index([propertyId, date])
+  @@index([propertyId, category])
+}
+
+model FixedAsset {
+  id               String        @id @default(cuid())
+  propertyId       String
+  setupExpenseId   String        @unique
+  name             String
+  category         SetupCategory
+  cost             Decimal       @db.Decimal(14, 2)
+  salvageValue     Decimal       @default(0) @db.Decimal(14, 2)
+  usefulLifeMonths Int // an ASSUMPTION you set; straight-line
+  inServiceDate    DateTime?     @db.Date
+  voidedAt         DateTime?
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+
+  property     Property     @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+  setupExpense SetupExpense @relation(fields: [setupExpenseId], references: [id], onDelete: Restrict)
+
+  @@index([propertyId])
+}
+
+// ---------- Lease ----------
+model Lease {
+  id          String      @id @default(cuid())
+  propertyId  String
+  candidateId String?
+  status      LeaseStatus @default(DRAFT)
+
+  landlordName    String
+  landlordPhone   String?
+  landlordEmail   String?
+  landlordAddress String?
+  premises        String? // property details / description of demised premises
+
+  monthlyRent           Decimal       @db.Decimal(14, 2)
+  securityDeposit       Decimal       @default(0) @db.Decimal(14, 2)
+  rentFrequency         RentFrequency @default(MONTHLY)
+  rentDueDay            Int           @default(5)
+  commencementDate      DateTime      @db.Date
+  expiryDate            DateTime      @db.Date
+  lockInMonths          Int           @default(0)
+  noticePeriodMonths    Int           @default(0)
+  escalationPct         Decimal       @default(0) @db.Decimal(7, 3)
+  escalationEveryMonths Int           @default(12)
+
+  escalationClause        String?
+  renewalOptions          String?
+  permittedActivities     String?
+  terminationClauses      String?
+  disasterClauses         String?
+  depositRefundConditions String?
+  notes                   String?
+
+  createdById String
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  property Property           @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+  clauses  LeaseClauseCheck[]
+
+  @@index([propertyId, status])
+}
+
+model LeaseClauseCheck {
+  id        String       @id @default(cuid())
+  leaseId   String
+  clauseKey String
+  status    ClauseStatus @default(NOT_REVIEWED)
+  reference String? // clause number / page in the document
+  notes     String?
+  updatedAt DateTime     @updatedAt
+
+  lease Lease @relation(fields: [leaseId], references: [id], onDelete: Cascade)
+
+  @@unique([leaseId, clauseKey])
+}
+
+// ---------- Compliance ----------
+model ComplianceItem {
+  id                    String             @id @default(cuid())
+  propertyId            String
+  name                  String
+  category              ComplianceCategory
+  authority             String?
+  registrationNumber    String?
+  issueDate             DateTime?          @db.Date
+  expiryDate            DateTime?          @db.Date
+  nextInspectionDate    DateTime?          @db.Date
+  inspectionEveryMonths Int?
+  responsiblePerson     String?
+  status                ComplianceStatus   @default(NOT_STARTED)
+  applicability         Applicability      @default(TO_CONFIRM)
+  renewalInstructions   String?
+  notes                 String?
+  createdById           String
+  createdAt             DateTime           @default(now())
+  updatedAt             DateTime           @updatedAt
+  archivedAt            DateTime?
+
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+
+  @@index([propertyId, category])
+}
+
+model RecurringTask {
+  id           String    @id @default(cuid())
+  propertyId   String
+  title        String
+  area         String? // e.g. Generator, Fire equipment, Monsoon checklist
+  everyMonths  Int
+  nextDueDate  DateTime  @db.Date
+  lastDoneDate DateTime? @db.Date
+  responsible  String?
+  notes        String?
+  active       Boolean   @default(true)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+
+  @@index([propertyId, active])
+}
+
+// ---------------------------------------------------------------- Milestone 3: planning
+enum ScenarioKind {
+  BASE
+  CONSERVATIVE
+  OPTIMISTIC
+  CUSTOM
+}
+
+/// A saved set of forecast assumptions. `assumptions` is the full, validated Assumptions JSON (decimal strings),
+/// so a scenario never changes when other modules change. Estimates only; never an actual.
+model Scenario {
+  id          String       @id @default(cuid())
+  propertyId  String
+  name        String
+  kind        ScenarioKind @default(CUSTOM)
+  notes       String?
+  assumptions Json
+  createdById String
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+  archivedAt  DateTime?
+
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+
+  @@index([propertyId, archivedAt])
+}
+
+// ---------------------------------------------------------------- Milestone 4: accommodation & bookings
+enum UnitKind {
+  ROOM
+  APARTMENT
+  DORM_BED
+}
+
+/// Housekeeping / operational state. Occupancy itself is derived from stays, never from this flag.
+enum UnitStatus {
+  AVAILABLE
+  OCCUPIED
+  CLEANING
+  MAINTENANCE
+  OUT_OF_SERVICE
+}
+
+enum BookingStatus {
+  CONFIRMED
+  CHECKED_IN
+  CHECKED_OUT
+  CANCELLED
+  NO_SHOW
+}
+
+enum BookingSource {
+  DIRECT
+  WALK_IN
+  PHONE
+  WHATSAPP
+  OTA
+  AGENT
+  OTHER
+}
+
+enum StayKind {
+  BOOKING
+  BLOCK
+}
+
+enum GuestPaymentKind {
+  RECEIPT
+  REFUND
+}
+
+enum PaymentAppliedTo {
+  ADVANCE
+  RECEIVABLE
+}
+
+model UnitType {
+  id           String   @id @default(cuid())
+  propertyId   String
+  name         String
+  kind         UnitKind @default(ROOM)
+  baseRate     Decimal  @db.Decimal(14, 2)
+  maxOccupancy Int      @default(2)
+  /// Default GST rate for stays in this type; each booking snapshots its own.
+  taxRateId    String?
+  description  String?
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now())
+
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+  taxRate  TaxRate? @relation(fields: [taxRateId], references: [id], onDelete: SetNull)
+  units    Unit[]
+
+  @@unique([propertyId, name])
+}
+
+model Unit {
+  id         String     @id @default(cuid())
+  propertyId String
+  typeId     String
+  code       String
+  floor      String?
+  status     UnitStatus @default(AVAILABLE)
+  notes      String?
+  active     Boolean    @default(true)
+  createdAt  DateTime   @default(now())
+
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+  type     UnitType @relation(fields: [typeId], references: [id], onDelete: Restrict)
+  stays    Stay[]
+
+  @@unique([propertyId, code])
+}
+
+/// Guest identity is restricted: the ID number is encrypted at rest and only revealed to guest_identity.view (audited).
+model Guest {
+  id          String   @id @default(cuid())
+  propertyId  String
+  name        String
+  phone       String?
+  email       String?
+  nationality String?
+  idType      String?
+  idNumberEnc String?
+  idLast4     String?
+  notes       String?
+  createdAt   DateTime @default(now())
+
+  property Property  @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+  bookings Booking[]
+
+  @@index([propertyId, name])
+  @@index([propertyId, phone])
+}
+
+model Booking {
+  id                 String        @id @default(cuid())
+  propertyId         String
+  code               String
+  guestId            String
+  status             BookingStatus @default(CONFIRMED)
+  source             BookingSource @default(DIRECT)
+  sourceNote         String?
+  adults             Int           @default(1)
+  children           Int           @default(0)
+  /// Derived from active stays: earliest start and latest end.
+  startDate          DateTime      @db.Date
+  endDate            DateTime      @db.Date
+  notes              String?
+  checkedInAt        DateTime?
+  checkedOutAt       DateTime?
+  cancelledAt        DateTime?
+  cancelReason       String?
+  /// Set when finalised: the invoice gross at check-out, or the retained cancellation/no-show fee.
+  finalAmount        Decimal?      @db.Decimal(14, 2)
+  advanceApplied     Decimal?      @db.Decimal(14, 2)
+  finalisedAt        DateTime?
+  finalTransactionId String?
+  createdById        String
+  createdAt          DateTime      @default(now())
+  updatedAt          DateTime      @updatedAt
+
+  property Property       @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+  guest    Guest          @relation(fields: [guestId], references: [id], onDelete: Restrict)
+  stays    Stay[]
+  payments GuestPayment[]
+
+  @@unique([propertyId, code])
+  @@index([propertyId, status, startDate])
+}
+
+/// One unit for a half-open date range [startDate, endDate). Also used for maintenance blocks (kind BLOCK).
+/// Overlap among ACTIVE stays on the same unit is rejected by a database exclusion constraint (migration 0006).
+model Stay {
+  id           String       @id @default(cuid())
+  propertyId   String
+  kind         StayKind     @default(BOOKING)
+  bookingId    String?
+  unitId       String
+  startDate    DateTime     @db.Date
+  endDate      DateTime     @db.Date
+  active       Boolean      @default(true)
+  blockReason  String?
+  // Pricing snapshot (BOOKING only)
+  ratePerNight Decimal      @default(0) @db.Decimal(14, 2)
+  priceBasis   PriceBasis   @default(EXCLUSIVE)
+  supply       SupplyType   @default(INTRA_STATE)
+  taxRateId    String?
+  ratePercent  Decimal      @default(0) @db.Decimal(6, 3)
+  treatment    TaxTreatment @default(NON_GST)
+  nights       Int          @default(0)
+  taxable      Decimal      @default(0) @db.Decimal(14, 2)
+  cgst         Decimal      @default(0) @db.Decimal(14, 2)
+  sgst         Decimal      @default(0) @db.Decimal(14, 2)
+  igst         Decimal      @default(0) @db.Decimal(14, 2)
+  totalTax     Decimal      @default(0) @db.Decimal(14, 2)
+  gross        Decimal      @default(0) @db.Decimal(14, 2)
+  createdById  String
+  createdAt    DateTime     @default(now())
+
+  booking Booking? @relation(fields: [bookingId], references: [id], onDelete: Restrict)
+  unit    Unit     @relation(fields: [unitId], references: [id], onDelete: Restrict)
+
+  @@index([propertyId, startDate, endDate])
+  @@index([bookingId])
+}
+
+model GuestPayment {
+  id            String           @id @default(cuid())
+  propertyId    String
+  bookingId     String
+  kind          GuestPaymentKind
+  appliedTo     PaymentAppliedTo
+  amount        Decimal          @db.Decimal(14, 2)
+  method        PaymentMethod
+  accountId     String
+  date          DateTime         @db.Date
+  reference     String?
+  notes         String?
+  transactionId String?
+  voidedAt      DateTime?
+  voidedById    String?
+  createdById   String
+  createdAt     DateTime         @default(now())
+
+  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Restrict)
+
+  @@index([bookingId])
+}
+
+// ---------- Milestone 5: operating expenses, inventory, café ----------
+enum OpexCategory {
+  RENT
+  UTILITIES
+  REPAIRS_MAINTENANCE
+  SUPPLIES
+  MARKETING
+  OTHER
+}
+
+enum StockMovementKind {
+  PURCHASE
+  SALE
+  WASTAGE
+  COUNT
+  VOID
+}
+
+/// Day-to-day business expense (post-opening). Setup/pre-opening spend lives in SetupExpense.
+model OperatingExpense {
+  id          String       @id @default(cuid())
+  propertyId  String
+  date        DateTime     @db.Date
+  category    OpexCategory
+  description String
+  vendor      String?
+  reference   String?
+  notes       String?
+
+  enteredAmount Decimal      @db.Decimal(14, 2)
+  priceBasis    PriceBasis   @default(EXCLUSIVE)
+  supply        SupplyType   @default(INTRA_STATE)
+  taxRateId     String?
+  ratePercent   Decimal      @default(0) @db.Decimal(7, 3)
+  treatment     TaxTreatment @default(NON_GST)
+  taxable       Decimal      @db.Decimal(14, 2)
+  cgst          Decimal      @default(0) @db.Decimal(14, 2)
+  sgst          Decimal      @default(0) @db.Decimal(14, 2)
+  igst          Decimal      @default(0) @db.Decimal(14, 2)
+  totalTax      Decimal      @default(0) @db.Decimal(14, 2)
+  gross         Decimal      @db.Decimal(14, 2)
+  itcEligible   Boolean      @default(false)
+
+  paymentAccountId String
+  paymentMethod    PaymentMethod
+  transactionId    String?
+  voidedAt         DateTime?
+  voidedById       String?
+  createdById      String
+  createdAt        DateTime      @default(now())
+
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+  taxRate  TaxRate? @relation(fields: [taxRateId], references: [id], onDelete: Restrict)
+
+  @@index([propertyId, date])
+}
+
+model InventoryItem {
+  id           String   @id @default(cuid())
+  propertyId   String
+  name         String
+  unit         String // kg, litre, pcs …
+  category     String   @default("General")
+  reorderLevel Decimal  @default(0) @db.Decimal(14, 3)
+  /// Quantity and total value on hand; unit cost = value ÷ onHand. Both are moved only by StockMovement rows.
+  onHand       Decimal  @default(0) @db.Decimal(14, 3)
+  stockValue   Decimal  @default(0) @db.Decimal(14, 2)
+  lastCost     Decimal  @default(0) @db.Decimal(14, 4)
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now())
+
+  property      Property        @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+  movements     StockMovement[]
+  recipeLines   RecipeLine[]
+  purchaseLines PurchaseLine[]
+
+  @@unique([propertyId, name])
+}
+
+/// Append-only stock history. quantity/value are signed (+ in, − out).
+model StockMovement {
+  id          String            @id @default(cuid())
+  propertyId  String
+  itemId      String
+  kind        StockMovementKind
+  date        DateTime          @db.Date
+  quantity    Decimal           @db.Decimal(14, 3)
+  value       Decimal           @db.Decimal(14, 2)
+  sourceType  String? // CafeSale | Purchase | Count
+  sourceId    String?
+  notes       String?
+  createdById String
+  createdAt   DateTime          @default(now())
+
+  property Property      @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+  item     InventoryItem @relation(fields: [itemId], references: [id], onDelete: Restrict)
+
+  @@index([propertyId, date])
+  @@index([itemId, date])
+  @@index([sourceType, sourceId])
+}
+
+model Purchase {
+  id               String        @id @default(cuid())
+  propertyId       String
+  date             DateTime      @db.Date
+  supplier         String
+  invoiceNo        String?
+  notes            String?
+  taxable          Decimal       @db.Decimal(14, 2)
+  totalTax         Decimal       @default(0) @db.Decimal(14, 2)
+  gross            Decimal       @db.Decimal(14, 2)
+  itcEligible      Boolean       @default(false)
+  paymentAccountId String
+  paymentMethod    PaymentMethod
+  transactionId    String?
+  voidedAt         DateTime?
+  voidedById       String?
+  createdById      String
+  createdAt        DateTime      @default(now())
+
+  property Property       @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+  lines    PurchaseLine[]
+
+  @@index([propertyId, date])
+}
+
+model PurchaseLine {
+  id            String       @id @default(cuid())
+  purchaseId    String
+  itemId        String
+  quantity      Decimal      @db.Decimal(14, 3)
+  enteredAmount Decimal      @db.Decimal(14, 2)
+  priceBasis    PriceBasis   @default(EXCLUSIVE)
+  supply        SupplyType   @default(INTRA_STATE)
+  taxRateId     String?
+  ratePercent   Decimal      @default(0) @db.Decimal(7, 3)
+  treatment     TaxTreatment @default(NON_GST)
+  taxable       Decimal      @db.Decimal(14, 2)
+  cgst          Decimal      @default(0) @db.Decimal(14, 2)
+  sgst          Decimal      @default(0) @db.Decimal(14, 2)
+  igst          Decimal      @default(0) @db.Decimal(14, 2)
+  totalTax      Decimal      @default(0) @db.Decimal(14, 2)
+  gross         Decimal      @db.Decimal(14, 2)
+
+  purchase Purchase      @relation(fields: [purchaseId], references: [id], onDelete: Restrict)
+  item     InventoryItem @relation(fields: [itemId], references: [id], onDelete: Restrict)
+  taxRate  TaxRate?      @relation(fields: [taxRateId], references: [id], onDelete: Restrict)
+
+  @@index([purchaseId])
+}
+
+model MenuItem {
+  id         String     @id @default(cuid())
+  propertyId String
+  name       String
+  category   String     @default("Food")
+  price      Decimal    @db.Decimal(12, 2)
+  priceBasis PriceBasis @default(INCLUSIVE)
+  taxRateId  String?
+  active     Boolean    @default(true)
+  createdAt  DateTime   @default(now())
+
+  property  Property       @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+  taxRate   TaxRate?       @relation(fields: [taxRateId], references: [id], onDelete: Restrict)
+  recipe    RecipeLine[]
+  saleLines CafeSaleLine[]
+
+  @@unique([propertyId, name])
+}
+
+model RecipeLine {
+  id         String  @id @default(cuid())
+  menuItemId String
+  itemId     String
+  quantity   Decimal @db.Decimal(14, 3)
+
+  menuItem MenuItem      @relation(fields: [menuItemId], references: [id], onDelete: Cascade)
+  item     InventoryItem @relation(fields: [itemId], references: [id], onDelete: Restrict)
+
+  @@unique([menuItemId, itemId])
+}
+
+model CafeSale {
+  id               String        @id @default(cuid())
+  propertyId       String
+  code             String // CS-000001
+  date             DateTime      @db.Date
+  paymentAccountId String
+  paymentMethod    PaymentMethod
+  note             String?
+  taxable          Decimal       @db.Decimal(14, 2)
+  totalTax         Decimal       @default(0) @db.Decimal(14, 2)
+  gross            Decimal       @db.Decimal(14, 2)
+  costOfGoods      Decimal       @default(0) @db.Decimal(14, 2)
+  transactionId    String?
+  voidedAt         DateTime?
+  voidedById       String?
+  createdById      String
+  createdAt        DateTime      @default(now())
+
+  property Property       @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+  lines    CafeSaleLine[]
+
+  @@unique([propertyId, code])
+  @@index([propertyId, date])
+}
+
+model CafeSaleLine {
+  id          String       @id @default(cuid())
+  saleId      String
+  menuItemId  String
+  name        String // snapshot
+  quantity    Int
+  unitPrice   Decimal      @db.Decimal(12, 2)
+  priceBasis  PriceBasis
+  supply      SupplyType   @default(INTRA_STATE)
+  taxRateId   String?
+  ratePercent Decimal      @default(0) @db.Decimal(7, 3)
+  treatment   TaxTreatment @default(NON_GST)
+  taxable     Decimal      @db.Decimal(14, 2)
+  cgst        Decimal      @default(0) @db.Decimal(14, 2)
+  sgst        Decimal      @default(0) @db.Decimal(14, 2)
+  igst        Decimal      @default(0) @db.Decimal(14, 2)
+  totalTax    Decimal      @default(0) @db.Decimal(14, 2)
+  gross       Decimal      @db.Decimal(14, 2)
+  costOfGoods Decimal      @default(0) @db.Decimal(14, 2)
+
+  sale     CafeSale @relation(fields: [saleId], references: [id], onDelete: Restrict)
+  menuItem MenuItem @relation(fields: [menuItemId], references: [id], onDelete: Restrict)
+
+  @@index([saleId])
+  @@index([menuItemId])
+}
+
+// ---------- Milestone 6: staff, tasks, maintenance, safety ----------
+enum AttendanceStatus {
+  PRESENT
+  HALF_DAY
+  ABSENT
+  LEAVE
+}
+
+enum LeaveStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum TaskStatus {
+  OPEN
+  DONE
+}
+
+enum TicketPriority {
+  LOW
+  NORMAL
+  HIGH
+  URGENT
+}
+
+enum TicketStatus {
+  OPEN
+  IN_PROGRESS
+  DONE
+}
+
+model Employee {
+  id            String    @id @default(cuid())
+  propertyId    String
+  name          String
+  phone         String?
+  jobTitle      String
+  joinedOn      DateTime  @db.Date
+  leftOn        DateTime? @db.Date
+  /// Restricted: only users with staff.salary can read or change this.
+  monthlySalary Decimal?  @db.Decimal(12, 2)
+  notes         String?
+  createdAt     DateTime  @default(now())
+
+  property   Property        @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+  attendance Attendance[]
+  leaves     LeaveRequest[]
+  salaries   SalaryPayment[]
+
+  @@index([propertyId])
+}
+
+model Attendance {
+  id         String           @id @default(cuid())
+  employeeId String
+  date       DateTime         @db.Date
+  status     AttendanceStatus
+  note       String?
+  markedById String
+  createdAt  DateTime         @default(now())
+
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+
+  @@unique([employeeId, date])
+  @@index([date])
+}
+
+model LeaveRequest {
+  id          String      @id @default(cuid())
+  employeeId  String
+  startDate   DateTime    @db.Date
+  endDate     DateTime    @db.Date
+  kind        String
+  reason      String?
+  status      LeaveStatus @default(PENDING)
+  decidedById String?
+  decidedAt   DateTime?
+  createdAt   DateTime    @default(now())
+
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+
+  @@index([employeeId])
+}
+
+model SalaryPayment {
+  id               String        @id @default(cuid())
+  employeeId       String
+  month            String // YYYY-MM the pay is for
+  amount           Decimal       @db.Decimal(12, 2)
+  date             DateTime      @db.Date
+  paymentAccountId String
+  paymentMethod    PaymentMethod
+  note             String?
+  transactionId    String?
+  voidedAt         DateTime?
+  voidedById       String?
+  createdById      String
+  createdAt        DateTime      @default(now())
+
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+
+  @@index([employeeId, month])
+}
+
+model Task {
+  id            String     @id @default(cuid())
+  propertyId    String
+  title         String
+  details       String?
+  assigneeId    String?
+  dueDate       DateTime?  @db.Date
+  status        TaskStatus @default(OPEN)
+  completedAt   DateTime?
+  completedById String?
+  createdById   String
+  createdAt     DateTime   @default(now())
+
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+
+  @@index([propertyId, status])
+  @@index([assigneeId])
+}
+
+model MaintenanceTicket {
+  id           String         @id @default(cuid())
+  propertyId   String
+  title        String
+  details      String?
+  unitId       String?
+  priority     TicketPriority @default(NORMAL)
+  status       TicketStatus   @default(OPEN)
+  assigneeId   String?
+  resolution   String?
+  completedAt  DateTime?
+  reportedById String
+  createdAt    DateTime       @default(now())
+
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+
+  @@index([propertyId, status])
+  @@index([assigneeId])
+}
+
+model Incident {
+  id           String   @id @default(cuid())
+  propertyId   String
+  date         DateTime @db.Date
+  kind         String
+  severity     String // MINOR | MODERATE | SERIOUS
+  description  String
+  actionTaken  String?
+  reportedById String
+  createdAt    DateTime @default(now())
+
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+
+  @@index([propertyId, date])
+}
+
+model SafetyCheck {
+  id         String    @id @default(cuid())
+  propertyId String
+  season     String
+  year       Int
+  itemKey    String
+  done       Boolean   @default(false)
+  note       String?
+  doneAt     DateTime?
+  doneById   String?
+
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Restrict)
+
+  @@unique([propertyId, season, year, itemKey])
+}
